@@ -49,19 +49,42 @@ if (!supabaseUrl || !supabaseKey) {
     if (signedIn) {
       setMigrationStatus('已登入。正在讀取雲端日記…');
       try {
-        const rows = await window.momentsDiaryCloud.list();
-        if (typeof window.momentsOnCloudDiaryLoaded === 'function') window.momentsOnCloudDiaryLoaded(rows);
-        setMigrationStatus(`雲端日記已同步：${rows.length} 筆。新增、編輯及刪除日記會直接同步至雲端。`);
+        const results = await Promise.allSettled([
+          window.momentsDiaryCloud.list(),
+          window.momentsRecordsCloud.listAll()
+        ]);
+        const diaryResult = results[0], otherResult = results[1];
+        const messages = [];
+        if (diaryResult.status === 'fulfilled') {
+          const diaryRows = diaryResult.value;
+          if (typeof window.momentsOnCloudDiaryLoaded === 'function') window.momentsOnCloudDiaryLoaded(diaryRows);
+          messages.push(`日記 ${diaryRows.length} 筆`);
+        } else {
+          if (typeof window.momentsOnCloudDiaryError === 'function') window.momentsOnCloudDiaryError(diaryResult.reason);
+          messages.push(`日記讀取失敗：${diaryResult.reason.message}`);
+        }
+        if (otherResult.status === 'fulfilled') {
+          const otherRows = otherResult.value;
+          if (typeof window.momentsOnCloudRecordsLoaded === 'function') window.momentsOnCloudRecordsLoaded(otherRows);
+          messages.push(`旅行 ${otherRows.filter(r => r.type === 'travel').length} 筆、人物 ${otherRows.filter(r => r.type === 'person').length} 筆、重要時刻 ${otherRows.filter(r => r.type === 'event').length} 筆`);
+        } else {
+          if (typeof window.momentsOnCloudRecordsError === 'function') window.momentsOnCloudRecordsError(otherResult.reason);
+          messages.push(`其他生活記錄讀取失敗：${otherResult.reason.message}`);
+        }
+        const hasError = results.some(r => r.status === 'rejected');
+        setMigrationStatus(`雲端同步結果：${messages.join('；')}。本機資料仍保留。`, hasError);
       } catch (e) {
-        setMigrationStatus(`雲端日記讀取失敗：${e.message}。本機資料仍保留，請先不要清除瀏覽器資料。`, true);
+        setMigrationStatus(`雲端資料讀取失敗：${e.message}。本機資料仍保留，請先不要清除瀏覽器資料。`, true);
         if (typeof window.momentsOnCloudDiaryError === 'function') window.momentsOnCloudDiaryError(e);
+        if (typeof window.momentsOnCloudRecordsError === 'function') window.momentsOnCloudRecordsError(e);
       }
     }
   }
 
   const { data: { session }, error } = await supabase.auth.getSession();
   if (error) errorBox.textContent = error.message;
-  await showSession(session);
+  // Defer until the cloud CRUD APIs below have been attached to window.
+  queueMicrotask(() => showSession(session));
 
   supabase.auth.onAuthStateChange((_event, nextSession) => {
     queueMicrotask(() => showSession(nextSession));
@@ -166,6 +189,65 @@ if (!supabaseUrl || !supabaseKey) {
     async remove(id) {
       const { error } = await supabase.from('journal_entries').delete().eq('id', id);
       if (error) throw error;
+    }
+  };
+
+  // Phase 4: cloud CRUD for trips, people, and important events.
+  // All reads/writes are scoped by Supabase RLS to the signed-in user.
+  window.momentsRecordsCloud = {
+    async listAll() {
+      const specs = [
+        ['travel', 'trips', 'id,user_id,title,location,start_date,end_date,description,share,created_at'],
+        ['person', 'people', 'id,user_id,title,relation,event_date,description,share,created_at'],
+        ['event', 'important_events', 'id,user_id,title,event_date,description,share,created_at']
+      ];
+      const results = await Promise.all(specs.map(async ([type, table, columns]) => {
+        const { data, error } = await supabase.from(table).select(columns);
+        if (error) throw new Error(`${table} 讀取失敗：${error.message}`);
+        return (data || []).map(row => ({
+          id: row.id, type, title: row.title,
+          date: type === 'travel' ? (row.start_date || '') : (row.event_date || ''),
+          place: type === 'travel' ? (row.location || '') : '',
+          relation: row.relation || '', body: row.description || '',
+          share: Boolean(row.share), created: row.created_at, _cloud: true
+        }));
+      }));
+      return results.flat().sort((a,b) => String(b.date || b.created || '').localeCompare(String(a.date || a.created || '')));
+    },
+    async create(record) {
+      const { data: { user }, error: userError } = await supabase.auth.getUser();
+      if (userError || !user) throw new Error('登入狀態已失效，請重新登入。');
+      const common = { user_id: user.id, title: record.title, share: Boolean(record.share) };
+      let table, payload;
+      if (record.type === 'travel') { table = 'trips'; payload = { ...common, location: record.place || null, start_date: record.date || null, description: record.body || '', end_date: null }; }
+      else if (record.type === 'person') { table = 'people'; payload = { ...common, relation: record.relation || null, event_date: record.date || null, description: record.body || '' }; }
+      else if (record.type === 'event') { table = 'important_events'; payload = { ...common, event_date: record.date || null, description: record.body || '' }; }
+      else throw new Error('不支援的記錄類型。');
+      const { data, error } = await supabase.from(table).insert(payload).select('*').single();
+      if (error) throw error;
+      return this.mapRow(record.type, data);
+    },
+    async update(type, id, record) {
+      let table, payload;
+      if (type === 'travel') { table = 'trips'; payload = { title: record.title, location: record.place || null, start_date: record.date || null, description: record.body || '', share: Boolean(record.share) }; }
+      else if (type === 'person') { table = 'people'; payload = { title: record.title, relation: record.relation || null, event_date: record.date || null, description: record.body || '', share: Boolean(record.share) }; }
+      else if (type === 'event') { table = 'important_events'; payload = { title: record.title, event_date: record.date || null, description: record.body || '', share: Boolean(record.share) }; }
+      else throw new Error('不支援的記錄類型。');
+      const { data, error } = await supabase.from(table).update(payload).eq('id', id).select('*').single();
+      if (error) throw error;
+      return this.mapRow(type, data);
+    },
+    async remove(type, id) {
+      const table = type === 'travel' ? 'trips' : type === 'person' ? 'people' : type === 'event' ? 'important_events' : null;
+      if (!table) throw new Error('不支援的記錄類型。');
+      const { error } = await supabase.from(table).delete().eq('id', id);
+      if (error) throw error;
+    },
+    mapRow(type, row) {
+      return { id: row.id, type, title: row.title,
+        date: type === 'travel' ? (row.start_date || '') : (row.event_date || ''),
+        place: type === 'travel' ? (row.location || '') : '', relation: row.relation || '',
+        body: row.description || '', share: Boolean(row.share), created: row.created_at, _cloud: true };
     }
   };
 
