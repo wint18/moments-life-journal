@@ -46,7 +46,17 @@ if (!supabaseUrl || !supabaseKey) {
     gate.style.display = signedIn ? 'none' : 'grid';
     document.querySelector('.shell').style.visibility = signedIn ? 'visible' : 'hidden';
     emailLabel.textContent = signedIn ? session.user.email : '';
-    if (signedIn) setMigrationStatus('已登入。舊記錄仍保留在本機；尚未執行雲端遷移。');
+    if (signedIn) {
+      setMigrationStatus('已登入。正在讀取雲端日記…');
+      try {
+        const rows = await window.momentsDiaryCloud.list();
+        if (typeof window.momentsOnCloudDiaryLoaded === 'function') window.momentsOnCloudDiaryLoaded(rows);
+        setMigrationStatus(`雲端日記已同步：${rows.length} 筆。新增、編輯及刪除日記會直接同步至雲端。`);
+      } catch (e) {
+        setMigrationStatus(`雲端日記讀取失敗：${e.message}。本機資料仍保留，請先不要清除瀏覽器資料。`, true);
+        if (typeof window.momentsOnCloudDiaryError === 'function') window.momentsOnCloudDiaryError(e);
+      }
+    }
   }
 
   const { data: { session }, error } = await supabase.auth.getSession();
@@ -122,6 +132,43 @@ if (!supabaseUrl || !supabaseKey) {
   };
 
   window.momentsSupabase = supabase;
+
+  // Phase 3: cloud-first diary CRUD. LocalStorage is never cleared or rewritten here.
+  window.momentsDiaryCloud = {
+    async list() {
+      const { data, error } = await supabase.from('journal_entries')
+        .select('id,user_id,title,content,mood,entry_date,share,created_at')
+        .order('entry_date', { ascending: false });
+      if (error) throw error;
+      return data || [];
+    },
+    async create(record) {
+      const { data: { user }, error: userError } = await supabase.auth.getUser();
+      if (userError || !user) throw new Error('登入狀態已失效，請重新登入。');
+      const { data, error } = await supabase.from('journal_entries').insert({
+        user_id: user.id, title: record.title, content: record.body || '',
+        mood: record.mood || null, entry_date: record.date || null,
+        share: Boolean(record.share)
+      }).select('id,user_id,title,content,mood,entry_date,share,created_at').single();
+      if (error) throw error;
+      return data;
+    },
+    async update(id, record) {
+      const { data, error } = await supabase.from('journal_entries').update({
+        title: record.title, content: record.body || '',
+        mood: record.mood || null, entry_date: record.date || null,
+        share: Boolean(record.share)
+      }).eq('id', id)
+        .select('id,user_id,title,content,mood,entry_date,share,created_at').single();
+      if (error) throw error;
+      return data;
+    },
+    async remove(id) {
+      const { error } = await supabase.from('journal_entries').delete().eq('id', id);
+      if (error) throw error;
+    }
+  };
+
 }
 
 window.runMomentsMigration = async function () {

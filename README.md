@@ -1,41 +1,30 @@
-# 拾光 · Moments — Phase 2: safe text migration
+# 拾光 · Moments — Phase 3: cloud diary sync
 
-This package preserves the existing warm-style website and adds a **manual, repeat-safe** migration from the browser's `moments_archive_v1` localStorage into Supabase.
+This package builds on Phase 2. It keeps the existing Supabase login and repeat-safe migration flow, and adds cloud CRUD for diary records (`journal_entries`).
 
-## Important safety notes
-- The migration is manual; it does not run automatically on login.
-- It does not delete or modify localStorage.
-- It uses stable IDs derived from legacy record type + legacy ID, so retrying uses upsert rather than creating duplicate rows.
-- It verifies that each submitted ID can be read back before reporting success.
-- The existing share flags are preserved as metadata only. They do not publish records publicly.
-- Photos/videos are not part of this text-only migration.
+## What changed
+- After login, the site reads the signed-in user's diary rows from Supabase.
+- New diaries are inserted into `journal_entries`.
+- Existing cloud diaries can be edited and deleted.
+- The diary share flag is updated in Supabase as metadata only; it does not publish a public page.
+- Other record types (travel, people, important events, photos/videos) remain in local browser storage for now.
+- The existing `moments_archive_v1` localStorage data is not cleared or rewritten by the cloud diary sync.
+- Local diary records not found in the cloud are kept visible as local-only entries. Saving one creates a cloud copy; the browser's original local data remains untouched.
 
-## Step 1 — Run the SQL
-1. Open Supabase Dashboard → SQL Editor.
-2. Open `supabase/phase2_migration.sql` from this package.
-3. Copy the full SQL into SQL Editor and run it.
-4. Confirm it completes without errors. It adds `share` columns to the existing text tables and creates the RLS-protected `people` table.
+## Deployment
+1. Replace the repository root files with this package, preserving the root folder structure.
+2. Keep the existing Vercel environment variables unchanged:
+   - `VITE_SUPABASE_URL`
+   - `VITE_SUPABASE_PUBLISHABLE_KEY`
+3. No new SQL is required if Phase 2 tables, columns, RLS policies, and authenticated grants are already installed and migration has succeeded.
+4. Commit to GitHub and wait for Vercel to deploy.
 
-The SQL assumes the previously created tables and columns described in the earlier project setup exist:
-- `journal_entries`: `id`, `user_id`, `title`, `content`, `mood`, `entry_date`, `created_at`
-- `trips`: `id`, `user_id`, `title`, `location`, `start_date`, `end_date`, `description`, `created_at`
-- `important_events`: `id`, `user_id`, `title`, `description`, `event_date`, `created_at`
+## Test after deployment
+1. Sign in and open 「日常日記」. The migrated diary should load from Supabase.
+2. Add a temporary test diary; refresh the page and confirm it remains.
+3. Edit that test diary; refresh and confirm the edit remains.
+4. Delete only the temporary test diary and confirm it disappears after refresh.
+5. Confirm the original local JSON backup is still saved. Do not clear browser data.
 
-If SQL reports a missing table or column, stop and share the exact error; do not guess at schema changes.
-
-## Step 2 — Deploy the website
-Replace the repository root files with the contents of this package (keep the root structure: `index.html`, `package.json`, `src/`, `supabase/`, `vercel.json`, and `main.js`). Commit to GitHub and let Vercel deploy. Keep the existing Vercel environment variables unchanged.
-
-## Step 3 — Migrate
-1. Sign in to the website.
-2. Open 「分享中心」.
-3. Confirm your existing local records are still visible in the website.
-4. Click 「遷移本機文字記錄到雲端」 once.
-5. Wait for the success message showing counts.
-6. Do not clear browser data. Keep the JSON backup.
-
-The migration reads the currently signed-in user's localStorage and writes to that user's Supabase rows under RLS. If it reports an error, keep the local records and report the full error message.
-
-## Current scope
-- Included: diary, travel, people, important events.
-- Not included yet: media files, ebooks, private/public share pages, editing/deleting cloud rows, and full cloud-first CRUD. This phase is migration only; it does not yet switch everyday saves to cloud storage.
+## Important
+If the site reports a permission or database error, do not run guessed SQL. Keep the browser data and send the exact error message for diagnosis. Never place a Supabase `service_role` or Secret key in frontend environment variables.
